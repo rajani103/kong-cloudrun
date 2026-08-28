@@ -1,0 +1,56 @@
+_format_version: "3.0"
+
+# One service, one route: Kong in front of the /products backend.
+# Local (Checkpoint 1) target is the docker-compose "backend" container.
+# Checkpoint 2 swaps `url` below to the deployed Cloud Run HTTPS URL —
+# nothing else in this file changes.
+services:
+  - name: products-service
+    url: https://kong-demo-backend-usevkisumq-de.a.run.app/products
+    routes:
+      - name: products-route
+        paths:
+          - /products
+        methods:
+          - GET
+    plugins:
+      # OSS key-auth: reject unauthenticated requests before they ever reach
+      # rate-limiting or the cache. Kong runs plugins in a fixed priority
+      # order regardless of declaration order here — key-auth (auth) always
+      # runs before rate-limiting, which runs before proxy-cache.
+      - name: key-auth
+        config:
+          key_names:
+            - apikey
+
+      # OSS rate-limiting: throttle at the edge before the slow backend
+      # ever sees the flood. `local` policy = counted in Kong's own
+      # memory, no external store needed — fine for a single-node demo.
+      - name: rate-limiting
+        config:
+          minute: 60
+          policy: local
+          fault_tolerant: true
+          hide_client_headers: false
+
+      # OSS proxy-cache: repeat GETs are served straight from memory,
+      # skipping the backend's 300ms sleep entirely. cache_ttl: 30s keeps
+      # the demo able to show a fresh miss again quickly if re-run.
+      - name: proxy-cache
+        config:
+          response_code:
+            - 200
+          request_method:
+            - GET
+          content_type:
+            - application/json
+          cache_ttl: 30
+          strategy: memory
+
+# Demo consumer + API key. This is a throwaway key for a local/demo Kong
+# instance, not a production secret — safe to commit alongside the config
+# it's declared in, and easy to rotate by replacing the `key` value.
+consumers:
+  - username: demo-consumer
+    keyauth_credentials:
+      - key: b5257e80b01073487a1f6881d84bdc8b
