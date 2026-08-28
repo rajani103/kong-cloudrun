@@ -8,14 +8,22 @@ richer than a strict "can't fail on stage" cut would be. Still keep each clip sh
 ## Cold start (under 2 minutes)
 
 ```bash
-cd ~/Desktop/kong-cloudrun/gateway
-docker compose up -d --build      # backend + Kong, ~30-40s
-docker ps                          # confirm both containers healthy
+docker compose -f gateway/docker-compose.yml up -d --build      # backend + Kong, ~30-40s
+docker compose -f gateway/docker-compose.yml ps                 # confirm both containers healthy
 curl -s -H "apikey: b5257e80b01073487a1f6881d84bdc8b" http://localhost:8000/products | jq .
 ```
 
-Cloud Run backend is already deployed and scale-to-zero — the first request of the day just
-eats a cold start (~1-2s), everything after is warm. Nothing to redeploy on stage.
+Cloud Run backend is already deployed and scale-to-zero — nothing to redeploy on stage. But do
+this warm-up curl **before** Beat 1, off camera, and not just for compute:
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" https://kong-demo-backend-usevkisumq-de.a.run.app/products
+```
+
+If the service has been idle, this first request eats a cold start (~1-2s) *and* the first
+request after a cold start is also the one whose Cloud Run request log takes longest to become
+queryable — sometimes past a minute. Doing this warm-up now means Beat 1's `cloud_run_hits.sh`
+check behaves normally instead of confusingly showing near-zero right after a real flood.
 
 The demo apikey below is a throwaway credential for this local Kong instance (declared in
 `gateway/kong.yml`), not a real secret — safe to say out loud on camera.
@@ -38,11 +46,13 @@ directly — no auth check, no rate limit. Watch the count climb with no cap.
 Immediately after, show how many of those actually cost Cloud Run compute:
 
 ```bash
-./load/cloud_run_hits.sh 1m
+./load/cloud_run_hits.sh 2m
 ```
 
 **Observed**: ~203 of 214 actually reached Cloud Run — essentially 1:1. Every request you send
-is a request Cloud Run bills for.
+is a request Cloud Run bills for. (Using a 2-minute window here, not 1 — log propagation right
+after this beat can lag a little since it's the first real traffic of the take. If you did the
+warm-up curl above, this should come back quickly and accurately.)
 
 ## Beat 2 — an unauthenticated request through Kong (protect the backend, security angle)
 
@@ -77,9 +87,14 @@ Immediately after, check Cloud Run again — this is the payoff shot:
 ./load/cloud_run_hits.sh 20s
 ```
 
-**Observed**: **0** requests reached Cloud Run in the 20s window right after 84,640 requests
-hit Kong. Rate-limiting rejected most of them outright; proxy-cache served the rest from
-memory. That's "protect the bill" made concrete, not just asserted.
+**Observed**: **~20** requests reached Cloud Run in the 20s window right after 84,640 requests
+hit Kong — not literally zero, and that's worth saying out loud on camera: Kong's `proxy-cache`
+doesn't lock or coalesce concurrent requests, so the very first wave of concurrent workers (here,
+20 — matching the flood's concurrency setting) all race past the still-empty cache and hit
+Cloud Run simultaneously before the first response comes back and populates it. Every request
+after that first wave is a `Hit`. So the real number is **~20 out of 84,640 — a 0.03%
+pass-through rate**, and it's an honest, explainable number rather than a suspiciously clean
+zero.
 
 ## Beat 4 — repeat GETs through Kong (cache hits are instant)
 
@@ -110,7 +125,7 @@ The 429 counter visibly racing away from the flat 200 line is the core visual. T
 1. The final `flood.sh` tally for Beat 1 (all `200`, no cap, no auth needed).
 2. The `401` response for an unauthenticated request through Kong.
 3. The final `flood.sh` tally for Beat 3 (`200` capped, `429` in the tens of thousands).
-4. The `cloud_run_hits.sh` output showing ~0 Cloud Run hits right after Beat 3's flood.
+4. The `cloud_run_hits.sh` output showing ~20 Cloud Run hits (vs. 84,640 sent) right after Beat 3's flood.
 5. The `curl -D -` output showing `X-Cache-Status: Miss` then `Hit` with `time_total` values.
 
 If a re-take goes wrong, cut to these stills — the story is identical.
@@ -125,7 +140,7 @@ If a re-take goes wrong, cut to these stills — the story is identical.
 | Direct flood (no Kong) | 214 reqs / 6s, 100% `200`, ~203 actually reached Cloud Run |
 | Unauthenticated request through Kong | `401`, rejected before rate-limiting/cache |
 | Flood through Kong (authenticated) | `200: 128`, `429: 84,512` in 8s |
-| Cloud Run hits right after that flood | **0** in the following 20s |
+| Cloud Run hits right after that flood | **~20** in the following 20s (~0.03% pass-through — the first concurrent wave races the still-empty cache) |
 | Cache Miss latency | ~0.68-0.78s (hits Cloud Run + 300ms sleep) |
 | Cache Hit latency | ~0.006s (~100-130x faster) |
 
