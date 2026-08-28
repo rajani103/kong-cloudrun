@@ -22,7 +22,7 @@ actually reach Cloud Run once Kong is in front — see `DEMO.md`.
 backend/    Flask API, GET /products (300ms sleep), Dockerfile listens on $PORT
 gateway/    Kong OSS DB-less: docker-compose.yml + kong.yml (service, route, plugins, consumer)
 load/       flood.sh (hey-driven load, live 200-vs-429 tally)
-            cloud_run_hits.sh (counts requests that actually reached Cloud Run)
+            cloud_run_hits.sh (reads the backend's own hit counter — reset/read)
 ```
 
 ## Run it locally
@@ -58,12 +58,18 @@ Flood it and watch the tally move:
 ../load/flood.sh http://localhost:8000/products 8 30 $APIKEY   # through Kong — 200s cap, 429s pile up
 ```
 
-Then check how many of those actually cost Cloud Run compute:
+Then check how many of those actually cost Cloud Run compute — the backend exposes `GET /stats`
+and `POST /stats/reset`, an in-memory counter read instantly, no log-propagation delay:
 
 ```bash
-../load/cloud_run_hits.sh 1m   # after the direct flood: close to 1:1
-../load/cloud_run_hits.sh 20s  # after the Kong flood: close to 0
+../load/cloud_run_hits.sh reset   # zero the counter before a beat
+../load/cloud_run_hits.sh         # read it after — direct flood: ~1:1, Kong flood: a handful
 ```
+
+That handful after the Kong flood isn't exactly zero: Kong's `proxy-cache` doesn't lock
+concurrent requests, so the first wave of concurrent workers (roughly your flood's `-c`
+concurrency) races the still-empty cache before it's populated. Everything after that is a
+cache `Hit`.
 
 ## Cloud Run deployment (the one billable resource)
 
